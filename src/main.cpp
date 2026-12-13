@@ -1,89 +1,257 @@
-// Animates white pixels to simulate flying through a star field
+
 #include <Arduino.h>
 #include <SPI.h>
+#include <SD.h>
 #include <TFT_eSPI.h>
+#include <TJpg_Decoder.h>
+#include <math.h>
 
-// Use hardware SPI
 TFT_eSPI tft = TFT_eSPI();
 
-// With 1024 stars the update rate is ~65 frames per second
-#define NSTARS 1024
-uint8_t sx[NSTARS] = {};
-uint8_t sy[NSTARS] = {};
-uint8_t sz[NSTARS] = {};
+#define SD_CS 5
 
-uint8_t za, zb, zc, zx;
+// Slideshow settings
+#define IMAGE_FOLDER "/resized_photos"
+#define MAX_IMAGES 118
+#define IMAGE_DELAY 3000
 
-// Fast 0-255 random number generator from http://eternityforest.com/Projects/rng.php:
-uint8_t __attribute__((always_inline)) rng()
-{
-  zx++;
-  za = (za^zc^zx);
-  zb = (zb+za);
-  zc = ((zc+(zb>>1))^za);
-  return zc;
+String images[MAX_IMAGES];
+int imageCount = 0;
+int currentImage = 0;
+
+unsigned long lastImageTime = 0;
+
+
+// Check if file is a JPEG
+bool isJPEG(String filename) {
+    filename.toLowerCase();
+
+    return filename.endsWith(".jpg") ||
+           filename.endsWith(".jpeg");
+}
+
+// Image resizing variables
+float resizeFactor = 1.0f;
+int offsetX = 0;
+int offsetY = 0;
+
+// Draw resized JPEG blocks
+bool drawJPEG(
+    int16_t x,
+    int16_t y,
+    uint16_t w,
+    uint16_t h,
+    uint16_t *bitmap
+) {
+    // Calculate destination coordinates
+    int dstX = offsetX + (int)floorf(x * resizeFactor);
+    int dstY = offsetY + (int)floorf(y * resizeFactor);
+
+    int dstRight = offsetX +
+        (int)ceilf((x + w) * resizeFactor);
+
+    int dstBottom = offsetY +
+        (int)ceilf((y + h) * resizeFactor);
+
+    int outW = dstRight - dstX;
+    int outH = dstBottom - dstY;
+
+    // Temporary buffer for resized pixels
+    uint16_t scaledBitmap[32 * 32];
+
+    if (outW <= 0 || outH <= 0 ||
+        outW > 32 || outH > 32) {
+        return false;
+    }
+
+    for (int dy = 0; dy < outH; dy++) {
+        for (int dx = 0; dx < outW; dx++) {
+
+            int srcX = (int)((dstX + dx - offsetX)
+                             / resizeFactor) - x;
+
+            int srcY = (int)((dstY + dy - offsetY)
+                             / resizeFactor) - y;
+
+            srcX = constrain(srcX, 0, w - 1);
+            srcY = constrain(srcY, 0, h - 1);
+
+            scaledBitmap[dy * outW + dx] =
+                bitmap[srcY * w + srcX];
+        }
+    }
+
+    // Display resized block
+    tft.pushImage(dstX, dstY, outW, outH, scaledBitmap);
+
+    return true;
+}
+
+// Scan SD card for images
+void scanImages() {
+    File folder = SD.open(IMAGE_FOLDER);
+
+    if (!folder || !folder.isDirectory()) {
+        Serial.println("Images folder not found!");
+        return;
+    }
+
+    File file = folder.openNextFile();
+
+    while (file && imageCount < MAX_IMAGES) {
+
+        if (!file.isDirectory()) {
+
+            String filename = String(file.name());
+
+            if (isJPEG(filename)) {
+
+                // Handle filenames returned with or without path
+                if (!filename.startsWith("/")) {
+                    filename = String(IMAGE_FOLDER) + "/" + filename;
+                }
+
+                images[imageCount] = filename;
+
+                Serial.print("Found image: ");
+                Serial.println(filename);
+
+                imageCount++;
+            }
+        }
+
+        file.close();
+        file = folder.openNextFile();
+    }
+
+    folder.close();
+
+    Serial.print("Total images found: ");
+    Serial.println(imageCount);
+}
+
+void displayImage() {
+
+    tft.fillScreen(TFT_BLACK);
+
+    Serial.print("Displaying: ");
+    Serial.println(images[currentImage]);
+
+    uint16_t jpgWidth = 0;
+    uint16_t jpgHeight = 0;
+
+    JRESULT result = TJpgDec.getSdJpgSize(
+        &jpgWidth,
+        &jpgHeight,
+        images[currentImage].c_str()
+    );
+
+    if (result != JDR_OK) {
+        Serial.println("Failed to read JPEG dimensions!");
+        return;
+    }
+
+    // JPEG scale is 1, so use the original dimensions
+    float decodedWidth = jpgWidth;
+    float decodedHeight = jpgHeight;
+
+    // Calculate scaling needed to fit the screen
+    float scaleX = (float)tft.width() / decodedWidth;
+    float scaleY = (float)tft.height() / decodedHeight;
+
+    resizeFactor = min(scaleX, scaleY);
+    resizeFactor = min(resizeFactor, 1.0f);
+
+    // Calculate final dimensions
+    int finalWidth = decodedWidth * resizeFactor;
+    int finalHeight = decodedHeight * resizeFactor;
+
+    // Center the image
+    offsetX = (tft.width() - finalWidth) / 2;
+    offsetY = (tft.height() - finalHeight) / 2;
+
+    Serial.print("Image dimensions: ");
+    Serial.print(jpgWidth);
+    Serial.print(" x ");
+    Serial.println(jpgHeight);
+
+    Serial.print("Position: ");
+    Serial.print(offsetX);
+    Serial.print(", ");
+    Serial.println(offsetY);
+
+    Serial.print("Final dimensions: ");
+    Serial.print(finalWidth);
+    Serial.print(" x ");
+    Serial.println(finalHeight);
+
+    // Draw the JPEG
+    JRESULT drawResult = TJpgDec.drawSdJpg(
+    0,
+    0,
+    images[currentImage].c_str()
+    );
+
+    Serial.print("Drawing result: ");
+    Serial.println((int)drawResult);
+
+    lastImageTime = millis();
 }
 
 void setup() {
-  za = random(256);
-  zb = random(256);
-  zc = random(256);
-  zx = random(256);
 
-  Serial.begin(115200);
-  tft.init();
-  tft.setRotation(1);
-  tft.fillScreen(TFT_BLACK);
+    Serial.begin(115200);
+    delay(500);
 
-  // fastSetup() must be used immediately before fastPixel() to prepare screen
-  // It must be called after any other graphics drawing function call if fastPixel()
-  // is to be called again
-  //tft.fastSetup(); // Prepare plot window range for fast pixel plotting
+    // Initialize display
+    tft.begin();
+    tft.setRotation(1);
+    tft.fillScreen(TFT_BLACK);
+
+    // Initialize SD
+    SPI.begin();
+
+    if (!SD.begin(SD_CS, SPI, 4000000)) {
+        Serial.println("SD initialization failed!");
+        return;
+    }
+
+    Serial.println("SD initialized!");
+
+    // Configure JPEG decoder
+    TJpgDec.setJpgScale(1);
+    TJpgDec.setSwapBytes(true);
+    TJpgDec.setCallback(drawJPEG);
+
+    // Find images
+    scanImages();
+
+    if (imageCount == 0) {
+
+        Serial.println("No JPEG images found!");
+
+        tft.setTextColor(TFT_RED);
+        tft.drawString("NO IMAGES FOUND", 20, 100, 2);
+
+        return;
+    }
+
+    // Start slideshow
+    displayImage();
 }
 
-void loop()
-{
-  unsigned long t0 = micros();
-  uint8_t spawnDepthVariation = 255;
+void loop() {
 
-  for(int i = 0; i < NSTARS; ++i)
-  {
-    if (sz[i] <= 1)
-    {
-      sx[i] = 160 - 120 + rng();
-      sy[i] = rng();
-      sz[i] = spawnDepthVariation--;
-    }
-    else
-    {
-      int old_screen_x = ((int)sx[i] - 160) * 256 / sz[i] + 160;
-      int old_screen_y = ((int)sy[i] - 120) * 256 / sz[i] + 120;
+    if (imageCount == 0) return;
 
-      // This is a faster pixel drawing function for occasions where many single pixels must be drawn
-      tft.drawPixel(old_screen_x, old_screen_y,TFT_BLACK);
+    if (millis() - lastImageTime >= IMAGE_DELAY) {
 
-      sz[i] -= 2;
-      if (sz[i] > 1)
-      {
-        int screen_x = ((int)sx[i] - 160) * 256 / sz[i] + 160;
-        int screen_y = ((int)sy[i] - 120) * 256 / sz[i] + 120;
-  
-        if (screen_x >= 0 && screen_y >= 0 && screen_x < 320 && screen_y < 240)
-        {
-          uint8_t r, g, b;
-          r = g = b = 255 - sz[i];
-          tft.drawPixel(screen_x, screen_y, tft.color565(r,g,b));
+        currentImage++;
+
+        if (currentImage >= imageCount) {
+            currentImage = 0;
         }
-        else
-          sz[i] = 0; // Out of screen, die.
-      }
+
+        displayImage();
     }
-  }
-  unsigned long t1 = micros();
-  //static char timeMicros[8] = {};
-
- // Calculate frames per second
-  Serial.println(1.0/((t1 - t0)/1000000.0));
 }
-
-
