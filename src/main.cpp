@@ -9,11 +9,13 @@
 TFT_eSPI tft = TFT_eSPI();
 
 #define SD_CS 5
+#define BUTTON_PIN 27
 
 // Slideshow settings
 #define IMAGE_FOLDER "/resized_photos"
-#define MAX_IMAGES 118
+#define MAX_IMAGES 170
 #define IMAGE_DELAY 3000
+#define MODE_MESSAGE_DURATION 2000
 
 String images[MAX_IMAGES];
 int imageCount = 0;
@@ -21,6 +23,41 @@ int currentImage = 0;
 
 unsigned long lastImageTime = 0;
 
+
+//Button Variables
+#define BUTTON_DEBOUNCE 50
+#define MODE_HOLD_TIME 1000
+
+bool showModeMessage = false;
+unsigned long modeMessageStart = 0;
+
+bool automaticMode = true;
+
+bool buttonState = HIGH;
+bool lastButtonReading = HIGH;
+
+unsigned long lastDebounceTime = 0;
+unsigned long buttonPressStart = 0;
+
+bool buttonPressed = false;
+
+void showModeNotification() {
+    // Clear the top-right corner
+    tft.fillRect(210, 0, 110, 25, TFT_BLACK);
+
+    tft.setTextSize(2);
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.setTextDatum(TR_DATUM);
+
+    if (automaticMode) {
+        tft.drawString("AUTOMATIC", 315, 5);
+    } else {
+        tft.drawString("MANUAL", 315, 5);
+    }
+
+    showModeMessage = true;
+    modeMessageStart = millis();
+}
 
 // Check if file is a JPEG
 bool isJPEG(String filename) {
@@ -196,6 +233,64 @@ void displayImage() {
     Serial.println((int)drawResult);
 
     lastImageTime = millis();
+
+    if (showModeMessage && millis() - modeMessageStart < MODE_MESSAGE_DURATION) {
+        showModeNotification();
+    }
+}
+
+void checkButton() {
+    bool reading = digitalRead(BUTTON_PIN);
+
+    if (reading != lastButtonReading) {
+        lastDebounceTime = millis();
+    }
+
+    if (millis() - lastDebounceTime > BUTTON_DEBOUNCE) {
+        if (reading != buttonState) {
+            buttonState = reading;
+
+            if (buttonState == LOW) {
+                buttonPressStart = millis();
+                buttonPressed = true;
+            }
+
+            if (buttonState == HIGH && buttonPressed) {
+                unsigned long pressDuration = millis() - buttonPressStart;
+
+               if (pressDuration >= MODE_HOLD_TIME) {
+                    automaticMode = !automaticMode;
+                    showModeNotification();  
+                }
+                else {
+                    currentImage++;
+
+                    if (currentImage >= imageCount) {
+                        currentImage = 0;
+                    }
+
+                    displayImage();
+                }
+
+                buttonPressed = false;
+            }
+        }
+    }
+
+    lastButtonReading = reading;
+}
+
+void shuffleImages() {
+    // Fisher-Yates shuffle
+    for (int i = imageCount - 1; i > 0; i--) {
+        int j = random(i + 1);
+
+        String temp = images[i];
+        images[i] = images[j];
+        images[j] = temp;
+    }
+
+    Serial.println("Images shuffled!");
 }
 
 void setup() {
@@ -203,10 +298,15 @@ void setup() {
     Serial.begin(115200);
     delay(500);
 
+    //randomizing images
+    randomSeed(analogRead(34));
+
     // Initialize display
     tft.begin();
     tft.setRotation(1);
     tft.fillScreen(TFT_BLACK);
+
+    pinMode(BUTTON_PIN, INPUT_PULLUP);
 
     // Initialize SD
     SPI.begin();
@@ -236,16 +336,20 @@ void setup() {
         return;
     }
 
+
+    shuffleImages();
+
     // Start slideshow
+    
     displayImage();
 }
 
 void loop() {
-
     if (imageCount == 0) return;
 
-    if (millis() - lastImageTime >= IMAGE_DELAY) {
+    checkButton();
 
+    if (automaticMode && millis() - lastImageTime >= IMAGE_DELAY) {
         currentImage++;
 
         if (currentImage >= imageCount) {
@@ -253,5 +357,13 @@ void loop() {
         }
 
         displayImage();
+    }
+
+    // Remove mode notification after 2 seconds
+    if (showModeMessage &&
+        millis() - modeMessageStart >= MODE_MESSAGE_DURATION) {
+
+        tft.fillRect(210, 0, 110, 25, TFT_BLACK);
+        showModeMessage = false;
     }
 }
